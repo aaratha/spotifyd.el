@@ -13,6 +13,7 @@
 ;;; Code:
 
 (require 'json)
+(require 'cl-lib)
 (require 'subr-x)
 (require 'url)
 (require 'url-parse)
@@ -80,6 +81,12 @@
 
 (defvar spotifyd--last-error nil
   "Error message for the last Web API request, when available.")
+
+(defvar spotifyd--liked-cache nil
+  "List of liked track URIs from the last selection.")
+
+(defvar spotifyd--liked-index nil
+  "Index of the currently selected liked track in `spotifyd--liked-cache'.")
 
 (defvar spotifyd--pkce-verifier nil
   "PKCE code verifier for the current auth flow.")
@@ -348,14 +355,27 @@ Uses a local callback server based on `spotifyd-redirect-uri'."
   (interactive)
   (spotifyd--request "POST" (spotifyd--maybe-device-url
                              "https://api.spotify.com/v1/me/player/next"))
-  (spotifyd--report-status "next"))
+  (spotifyd--report-status "next")
+  (spotifyd--queue-next-liked 1))
 
 (defun spotifyd-previous ()
   "Skip to previous track."
   (interactive)
   (spotifyd--request "POST" (spotifyd--maybe-device-url
                              "https://api.spotify.com/v1/me/player/previous"))
-  (spotifyd--report-status "previous"))
+  (spotifyd--report-status "previous")
+  (spotifyd--queue-next-liked -1))
+
+(defun spotifyd-play-pause ()
+  "Toggle between play and pause based on current player state."
+  (interactive)
+  (let* ((state (spotifyd--request "GET" "https://api.spotify.com/v1/me/player"))
+         (is-playing (and state (alist-get 'is_playing state))))
+    (if (null state)
+        (message "spotifyd: no active player")
+      (if is-playing
+          (spotifyd-pause)
+        (spotifyd-play)))))
 
 (defun spotifyd-quit ()
   "Stop playback and kill spotifyd."
@@ -398,6 +418,24 @@ With prefix arg, start playback immediately."
             (if (string-match-p "\\?" url) "&" "?")
             "device_id=" (spotifyd--url-encode spotifyd-preferred-device-id))))
 
+(defun spotifyd--queue-uri (uri)
+  "Queue URI on the preferred device if configured."
+  (spotifyd--request "POST"
+                     (spotifyd--maybe-device-url
+                      (concat "https://api.spotify.com/v1/me/player/queue?uri="
+                              (spotifyd--url-encode uri)))))
+
+(defun spotifyd--queue-next-liked (delta)
+  "Advance the liked index by DELTA and queue the next liked song."
+  (when (and spotifyd--liked-cache spotifyd--liked-index)
+    (let* ((new-index (max 0 (min (1- (length spotifyd--liked-cache))
+                                  (+ spotifyd--liked-index delta))))
+           (queue-index (1+ new-index)))
+      (setq spotifyd--liked-index new-index)
+      (when (< queue-index (length spotifyd--liked-cache))
+        (spotifyd--queue-uri (nth queue-index spotifyd--liked-cache))
+        (message "spotifyd: queued next liked song")))))
+
 (defun spotifyd-liked-songs ()
   "Select and play a liked song from the first page of results."
   (interactive)
@@ -416,13 +454,24 @@ With prefix arg, start playback immediately."
                                     uri)))
                           items))
          (selection (completing-read "Liked track: " (mapcar #'car choices) nil t))
-         (uri (cdr (assoc selection choices))))
+         (selected-index (cl-position selection choices :key #'car :test #'string=))
+         (uri (cdr (assoc selection choices)))
+         (uris (mapcar #'cdr choices)))
     (unless uri
       (user-error "No track selected"))
     (spotifyd--request "PUT" (spotifyd--maybe-device-url
                               "https://api.spotify.com/v1/me/player/play")
                        `((uris . [,uri])))
-    (spotifyd--report-status "play selection")))
+    (spotifyd--report-status "play selection")
+    (setq spotifyd--liked-cache uris)
+    (setq spotifyd--liked-index selected-index)
+    (when selected-index
+      (let ((queued 0))
+        (dolist (pair (nthcdr (1+ selected-index) choices))
+          (spotifyd--queue-uri (cdr pair))
+          (setq queued (1+ queued)))
+        (when (> queued 0)
+          (message "spotifyd: queued %d liked tracks" queued))))))
 
 (defun spotifyd-start ()
   "Start spotifyd, prompting the user if it is not installed."
